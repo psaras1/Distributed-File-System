@@ -137,4 +137,30 @@ public class FileIndex {
       fileInfo.state = FileState.REMOVE_IN_PROGRESS;
     }
   }
+
+  /**
+   * Get files stored on a specific Dstore
+   */
+  public synchronized Set<String> getFilesOnDstore(int dstorePort) {
+    Set<String> dstoreFiles = new HashSet<>();
+    for (Map.Entry<String, FileInfo> entry : files.entrySet()) {
+      if (entry.getValue().dstorePorts.contains(dstorePort)) {
+        dstoreFiles.add(entry.getKey());
+      }
+    }
+    return dstoreFiles;
+  }
+
+  /**
+   * Get Dstores storing a specific file
+   */
+  public synchronized List<Integer> getDstoresForFile(int dstorePort) {
+    List<Integer> filesOnDstore = new ArrayList<>();
+    for (Map.Entry<String, FileInfo> entry : files.entrySet()) {
+      if (entry.getValue().dstorePorts.contains(dstorePort)) {
+        filesOnDstore.add(dstorePort);
+      }
+    }
+    return filesOnDstore;
+  }
 }
