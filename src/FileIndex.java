@@ -163,4 +163,29 @@ public class FileIndex {
     }
     return filesOnDstore;
   }
+
+  /**
+   * Add a Dstore to the list of Dstores storing a file
+   */
+  public synchronized void addDstoreToFile(String filename, int dstorePort) {
+    FileInfo fileInfo = files.get(filename);
+    if (fileInfo != null) {
+      fileInfo.dstorePorts.add(dstorePort);
+    }
+  }
+
+  /**
+   * Check if a specific Dstore stores a file
+   */
+  public synchronized boolean isDstoreStoringFile(String filename, int dstorePort) {
+    FileInfo fileInfo = files.get(filename);
+    return fileInfo != null && fileInfo.dstorePorts.contains(dstorePort);
+  }
+
+  /**
+   * Get the total number of files across all Dstores
+   */
+  public synchronized int getTotalFileCount() {
+    return files.size();
+  }
 }

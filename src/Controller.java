@@ -256,39 +256,6 @@ public class Controller {
       }
     }
   }
-
-  // Process a specific client message
-  // Process a specific client message
-  private void processClientMessage(Socket socket, String message, BufferedReader reader, PrintWriter writer) {
-    String[] tokens = message.split(" ");
-
-    // Check if we have enough Dstores
-    if (connectedDstores.size() < replicationFactor) {
-      writer.println(Protocol.ERROR_NOT_ENOUGH_DSTORES_TOKEN);
-      return;
-    }
-
-    // Route message based on its type
-    switch (tokens[0]) {
-      case Protocol.LIST_TOKEN:
-        handleListRequest(writer);
-        break;
-      case Protocol.STORE_TOKEN:
-        if (tokens.length == 3) {
-          try {
-            handleStoreRequest(tokens[1], Integer.parseInt(tokens[2]), writer);
-          } catch (NumberFormatException e) {
-            System.err.println("Invalid STORE message format: " + message);
-          }
-        } else {
-          System.err.println("Invalid STORE message format: " + message);
-        }
-        break;
-      default:
-        System.err.println("Unhandled client message: " + message);
-    }
-  }
-
   // Handle store request
   private void handleStoreRequest(String filename, int filesize, PrintWriter writer) {
     // Check if file already exists
@@ -313,19 +280,6 @@ public class Controller {
     writer.println(storeToMessage.toString());
   }
 
-  // Select Dstores for storing a file
-  private List<Integer> selectDstoresForStore(int filesize) {
-    // Get list of Dstore ports
-    List<Integer> dstorePorts = new ArrayList<>(connectedDstores.keySet());
-
-    // Sort Dstores by number of files they currently store
-    dstorePorts.sort(Comparator.comparingInt(port ->
-        fileIndex.getDstoresForFile(port).size()
-    ));
-
-    // Return first R Dstores
-    return dstorePorts.subList(0, Math.min(replicationFactor, dstorePorts.size()));
-  }
 
   // Handle LIST request from client
   private void handleListRequest(PrintWriter writer) {
@@ -441,5 +395,114 @@ public class Controller {
 
       System.out.println("Rebalance operation completed");
     }
+  }
+
+  // Process a specific client message
+  private void processClientMessage(Socket socket, String message, BufferedReader reader, PrintWriter writer) throws IOException {
+    String[] tokens = message.split(" ");
+
+    // Check if we have enough Dstores
+    if (connectedDstores.size() < replicationFactor) {
+      writer.println(Protocol.ERROR_NOT_ENOUGH_DSTORES_TOKEN);
+      return;
+    }
+
+    // Route message based on its type
+    switch (tokens[0]) {
+      case Protocol.LIST_TOKEN:
+        handleListRequest(writer);
+        break;
+      case Protocol.STORE_TOKEN:
+        if (tokens.length == 3) {
+          try {
+            handleStoreRequest(socket, tokens[1], Integer.parseInt(tokens[2]), reader, writer);
+          } catch (NumberFormatException e) {
+            System.err.println("Invalid STORE message format: " + message);
+          }
+        } else {
+          System.err.println("Invalid STORE message format: " + message);
+        }
+        break;
+      default:
+        System.err.println("Unhandled client message: " + message);
+    }
+  }
+
+  // Handle store request
+  private void handleStoreRequest(Socket clientSocket, String filename, int filesize, BufferedReader reader, PrintWriter writer) throws IOException {
+    // Check if file already exists
+    if (fileIndex.fileExists(filename)) {
+      writer.println(Protocol.ERROR_FILE_ALREADY_EXISTS_TOKEN);
+      return;
+    }
+
+    // Ensure filesize is valid
+    if (filesize <= 0 || filesize > 100 * 1024) { // 100KB max file size
+      System.err.println("Invalid file size for " + filename + ": " + filesize);
+      writer.println(Protocol.ERROR_FILE_DOES_NOT_EXIST_TOKEN);
+      return;
+    }
+
+    // Add file to index
+    fileIndex.addFile(filename, filesize);
+
+    // Select R Dstores for storing the file
+    List<Integer> selectedDstorePorts = selectDstoresForStore(filesize);
+
+    // Ensure we have enough Dstores
+    if (selectedDstorePorts.size() < replicationFactor) {
+      fileIndex.removeFile(filename);
+      writer.println(Protocol.ERROR_NOT_ENOUGH_DSTORES_TOKEN);
+      return;
+    }
+
+    // Prepare STORE_TO response
+    StringBuilder storeToMessage = new StringBuilder(Protocol.STORE_TO_TOKEN);
+    for (int port : selectedDstorePorts) {
+      storeToMessage.append(" ").append(port);
+    }
+
+    // Send STORE_TO response
+    writer.println(storeToMessage.toString());
+
+    // Wait for STORE confirmation from Dstores
+    CountDownLatch storeLatch = new CountDownLatch(replicationFactor);
+
+    // Submit a task to wait for STORE_ACK from Dstores
+    executorService.submit(() -> {
+      try {
+        // Wait for all Dstores to send STORE_ACK or timeout
+        boolean completed = storeLatch.await(timeout, TimeUnit.MILLISECONDS);
+
+        if (completed) {
+          // Mark store as complete
+          fileIndex.markStoreComplete(filename);
+
+          // Inform client of successful store
+          writer.println(Protocol.STORE_COMPLETE_TOKEN);
+        } else {
+          // Remove file from index if store didn't complete in time
+          fileIndex.removeFile(filename);
+          System.err.println("Store operation for " + filename + " timed out");
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        fileIndex.removeFile(filename);
+      }
+    });
+  }
+
+  // Select Dstores for storing a file
+  private List<Integer> selectDstoresForStore(int filesize) {
+    // Get list of Dstore ports
+    List<Integer> dstorePorts = new ArrayList<>(connectedDstores.keySet());
+
+    // Sort Dstores by number of files they currently store
+    dstorePorts.sort(Comparator.comparingInt(port ->
+        fileIndex.getFilesOnDstore(port).size()
+    ));
+
+    // Return first R Dstores
+    return dstorePorts.subList(0, Math.min(replicationFactor, dstorePorts.size()));
   }
 }

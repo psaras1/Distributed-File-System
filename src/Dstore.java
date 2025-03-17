@@ -102,9 +102,88 @@ public class Dstore {
   }
 
   // Handle messages from Controller
+  // Handle messages from Controller
   private void handleControllerMessage(String message) {
-    // TODO: Implement message handling for different protocol messages
-    System.out.println("Received from Controller: " + message);
+    String[] tokens = message.split(" ");
+
+    switch (tokens[0]) {
+      case Protocol.LIST_TOKEN:
+        // Respond with list of files in the folder
+        File folder = new File(fileFolder);
+        File[] files = folder.listFiles();
+
+        StringBuilder response = new StringBuilder(Protocol.LIST_TOKEN);
+        if (files != null) {
+          for (File file : files) {
+            response.append(" ").append(file.getName());
+          }
+        }
+
+        controllerWriter.println(response.toString());
+        break;
+      case Protocol.STORE_TOKEN:
+        // Handle store request
+        if (tokens.length >= 3) {
+          try {
+            String filename = tokens[1];
+            int filesize = Integer.parseInt(tokens[2]);
+            handleStoreRequest(filename, filesize);
+          } catch (NumberFormatException | IOException e) {
+            System.err.println("Invalid STORE message: " + message);
+          }
+        }
+        break;
+      default:
+        System.out.println("Unhandled message from Controller: " + message);
+    }
+  }
+
+  // Handle store request from Controller
+  private void handleStoreRequest(String filename, int filesize) throws IOException {
+    // Prepare to receive file
+    ServerSocket storeServerSocket = new ServerSocket(0); // Use any available port
+    int storePort = storeServerSocket.getLocalPort();
+
+    // Acknowledge the store request to Controller
+    controllerWriter.println(Protocol.ACK_TOKEN);
+
+    // Wait for client connection
+    Socket clientSocket = storeServerSocket.accept();
+
+    try (
+        InputStream in = clientSocket.getInputStream();
+        FileOutputStream fileOut = new FileOutputStream(new File(fileFolder, filename))
+    ) {
+      // Read file content
+      byte[] buffer = new byte[1024];
+      int bytesRead;
+      int totalBytesRead = 0;
+
+      while ((bytesRead = in.read(buffer)) != -1) {
+        fileOut.write(buffer, 0, bytesRead);
+        totalBytesRead += bytesRead;
+
+        // Check if we've read the expected number of bytes
+        if (totalBytesRead >= filesize) {
+          break;
+        }
+      }
+
+      // Verify file size
+      if (totalBytesRead != filesize) {
+        System.err.println("File size mismatch for " + filename);
+        // Delete the incomplete file
+        new File(fileFolder, filename).delete();
+        return;
+      }
+
+      // Send STORE_ACK to Controller
+      controllerWriter.println(Protocol.STORE_ACK_TOKEN + " " + filename);
+    } finally {
+      // Close client socket and store server socket
+      clientSocket.close();
+      storeServerSocket.close();
+    }
   }
 
   // Start server to accept file transfer connections
@@ -116,7 +195,7 @@ public class Dstore {
 
         while (true) {
           Socket clientSocket = serverSocket.accept();
-          // TODO: Handle file transfer connections
+          // Handle file transfer connection
           handleFileTransferConnection(clientSocket);
         }
       } catch (IOException e) {
@@ -125,9 +204,72 @@ public class Dstore {
     }).start();
   }
 
+
   // Handle individual file transfer connections
   private void handleFileTransferConnection(Socket socket) {
-    // TODO: Implement file transfer logic
-    System.out.println("New file transfer connection");
+    try (BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+        PrintWriter writer = new PrintWriter(socket.getOutputStream(), true)) {
+
+      // Read first message
+      String message = reader.readLine();
+
+      if (message == null) {
+        socket.close();
+        return;
+      }
+
+      String[] tokens = message.split(" ");
+
+      switch (tokens[0]) {
+        case Protocol.STORE_TOKEN:
+          if (tokens.length == 3) {
+            String filename = tokens[1];
+            int filesize = Integer.parseInt(tokens[2]);
+
+            // Acknowledge store request
+            writer.println(Protocol.ACK_TOKEN);
+
+            // Receive file content
+            try (FileOutputStream fileOut = new FileOutputStream(new File(fileFolder, filename))) {
+              byte[] buffer = new byte[1024];
+              int bytesRead;
+              int totalBytesRead = 0;
+
+              InputStream in = socket.getInputStream();
+              while ((bytesRead = in.read(buffer)) != -1) {
+                fileOut.write(buffer, 0, bytesRead);
+                totalBytesRead += bytesRead;
+
+                // Check if we've read the expected number of bytes
+                if (totalBytesRead >= filesize) {
+                  break;
+                }
+              }
+
+              // Verify file size
+              if (totalBytesRead != filesize) {
+                System.err.println("File size mismatch for " + filename);
+                // Delete the incomplete file
+                new File(fileFolder, filename).delete();
+                return;
+              }
+
+              // Send STORE_ACK to Controller
+              controllerWriter.println(Protocol.STORE_ACK_TOKEN + " " + filename);
+            }
+          }
+          break;
+        default:
+          System.err.println("Unhandled file transfer message: " + message);
+      }
+    } catch (IOException | NumberFormatException e) {
+      System.err.println("Error handling file transfer: " + e.getMessage());
+    } finally {
+      try {
+        socket.close();
+      } catch (IOException e) {
+        System.err.println("Error closing socket: " + e.getMessage());
+      }
+    }
   }
 }
