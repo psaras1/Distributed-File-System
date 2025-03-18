@@ -73,7 +73,7 @@ public class ClientMain {
 				try { client.disconnect(); } catch(Exception e) { e.printStackTrace(); }
 		}
 	}
-	
+
 	public static void testClient(int cport, int timeout, File downloadFolder, File uploadFolder) {
 		Client client = null;
 		
@@ -127,5 +127,7 @@ public class ClientMain {
 		
 		return list;
 	}
+
+
 	
 }
