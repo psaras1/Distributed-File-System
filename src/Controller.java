@@ -2,786 +2,1055 @@ import java.io.*;
 import java.net.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class Controller {
-  private final int cport;
+  private final int port;
   private final int replicationFactor;
-  private final int timeout;
-  private final int rebalancePeriod;
-  private ServerSocket serverSocket;
-  private final ConcurrentMap<Integer, DstoreInfo> connectedDstores;
-  private final FileIndex fileIndex;
-  private final ExecutorService executorService;
-  private final ScheduledExecutorService rebalanceScheduler;
-  private boolean rebalanceInProgress = false;
-  private final Object rebalanceLock = new Object();
-  private final Map<String, CountDownLatch> operationLatches = new ConcurrentHashMap<>();
-  private final Map<String, Set<Integer>> acknowledgedDstores = new ConcurrentHashMap<>();
-  private final Map<String, Set<Integer>> loadBalanceTracker = new ConcurrentHashMap<>();
+  private final int timeout; // in milliseconds
+  private final int rebalancePeriod; // in seconds
 
-  public static void main(String[] args) {
-    if (args.length != 4) {
-      System.out.println("Usage: java Controller cport R timeout rebalance_period");
-      System.exit(1);
-    }
+  // Data structures for tracking Dstores and files
+  private final List<Integer> dstorePorts = Collections.synchronizedList(new ArrayList<>());
+  private final Map<Integer, Socket> dstoreConnections = Collections.synchronizedMap(new HashMap<>());
 
-    try {
-      int cport = Integer.parseInt(args[0]);
-      int r = Integer.parseInt(args[1]);
-      int timeout = Integer.parseInt(args[2]);
-      int rebalancePeriod = Integer.parseInt(args[3]);
+  // File index and metadata
+  private final Map<String, List<Integer>> fileIndex = Collections.synchronizedMap(new HashMap<>());
+  private final Map<String, Long> fileSizes = Collections.synchronizedMap(new HashMap<>());
+  private final Map<String, FileState> fileStates = Collections.synchronizedMap(new HashMap<>());
 
-      Controller controller = new Controller(cport, r, timeout, rebalancePeriod);
-      controller.start();
-    } catch (NumberFormatException e) {
-      System.out.println("Invalid argument format.");
-      System.exit(1);
-    }
-  }
+  // Ongoing operations tracking
+  private final Map<String, StoreOperation> storeOperations = Collections.synchronizedMap(new HashMap<>());
+  private final Map<String, RemoveOperation> removeOperations = Collections.synchronizedMap(new HashMap<>());
+  private final Map<Socket, ReloadState> reloadStates = Collections.synchronizedMap(new HashMap<>());
 
-  public Controller(int cport, int replicationFactor, int timeout, int rebalancePeriod) {
-    this.cport = cport;
+  // Rebalance state
+  private final AtomicBoolean rebalanceInProgress = new AtomicBoolean(false);
+  private final List<Integer> rebalancingDstores = Collections.synchronizedList(new ArrayList<>());
+  private final ConcurrentHashMap<Integer, List<String>> dstoreFiles = new ConcurrentHashMap<>();
+  private final AtomicInteger rebalanceCompletedCount = new AtomicInteger(0);
+
+  public Controller(int port, int replicationFactor, int timeout, int rebalancePeriod) {
+    this.port = port;
     this.replicationFactor = replicationFactor;
     this.timeout = timeout;
     this.rebalancePeriod = rebalancePeriod;
-    this.connectedDstores = new ConcurrentHashMap<>();
-    this.fileIndex = new FileIndex();
-    this.executorService = Executors.newCachedThreadPool();
-    this.rebalanceScheduler = Executors.newScheduledThreadPool(1);
+
+    try {
+      ControllerLogger.init(Loggert.LoggingType.ON_FILE_AND_TERMINAL);
+    } catch (IOException e) {
+      System.err.println("Failed to initialize logger: " + e.getMessage());
+    }
   }
 
   public void start() {
-    try {
-      serverSocket = new ServerSocket(cport);
-      System.out.println("Controller started on port " + cport);
+    // Start rebalance scheduler
+    scheduleRebalance();
 
-      // Schedule rebalance operation
-      rebalanceScheduler.scheduleAtFixedRate(
-          () -> {
-            try {
-              performRebalance();
-            } catch (Exception e) {
-              System.err.println("Error in rebalance: " + e.getMessage());
-            }
-          },
-          rebalancePeriod,
-          rebalancePeriod,
-          TimeUnit.SECONDS
-      );
+    // Start server socket to accept connections
+    try (ServerSocket serverSocket = new ServerSocket(port)) {
+      System.out.println("Controller started on port " + port);
 
       while (true) {
-        Socket socket = serverSocket.accept();
-        System.out.println("New connection accepted");
-        executorService.submit(() -> handleConnection(socket));
+        Socket clientSocket = serverSocket.accept();
+        new Thread(() -> handleConnection(clientSocket)).start();
       }
     } catch (IOException e) {
-      System.err.println("Error starting Controller: " + e.getMessage());
-      shutdown();
+      System.err.println("Error starting controller: " + e.getMessage());
     }
   }
 
-  private void shutdown() {
-    try {
-      if (serverSocket != null && !serverSocket.isClosed()) {
-        serverSocket.close();
+  private void scheduleRebalance() {
+    ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
+    scheduler.scheduleAtFixedRate(() -> {
+      if (dstorePorts.size() >= replicationFactor && !rebalanceInProgress.get()) {
+        rebalanceInProgress.set(true);
+        performRebalance();
       }
-      executorService.shutdown();
-      rebalanceScheduler.shutdown();
-
-      for (DstoreInfo dstore : connectedDstores.values()) {
-        try {
-          dstore.getSocket().close();
-        } catch (IOException e) {
-          System.err.println("Error closing Dstore connection: " + e.getMessage());
-        }
-      }
-    } catch (IOException e) {
-      System.err.println("Error during shutdown: " + e.getMessage());
-    }
+    }, rebalancePeriod, rebalancePeriod, TimeUnit.SECONDS);
   }
 
   private void handleConnection(Socket socket) {
     try {
       BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
-      String firstLine = reader.readLine();
 
-      if (firstLine == null) {
+      // Read the first message to determine if it's a client or Dstore
+      String message = reader.readLine();
+      if (message == null) {
         socket.close();
         return;
       }
 
-      String[] parts = firstLine.split(" ");
+      ControllerLogger.getInstance().messageReceived(socket, message);
 
-      if (parts[0].equals(Protocol.JOIN_TOKEN)) {
-        handleDstoreJoin(socket, parts);
+      // Parse the message
+      String[] parts = message.split(" ");
+      String command = parts[0];
+
+      // Check if it's a Dstore joining
+      if (command.equals(Protocol.JOIN_TOKEN)) {
+        handleJoinRequest(socket, parts);
+        // Handle Dstore messages in separate thread
+        new Thread(() -> handleDstoreMessages(socket)).start();
       } else {
-        handleClientRequest(socket, firstLine, reader);
+        // Handle client request
+        handleClientRequest(socket, message);
       }
     } catch (IOException e) {
-      System.err.println("Error handling connection: " + e.getMessage());
       try {
         socket.close();
       } catch (IOException ex) {
-        System.err.println("Error closing socket: " + ex.getMessage());
+        // Ignore
       }
     }
   }
 
-  private void handleDstoreJoin(Socket socket, String[] parts) {
+  private void handleDstoreMessages(Socket socket) {
     try {
-      if (parts.length != 2) {
-        System.err.println("Invalid JOIN message");
-        socket.close();
-        return;
-      }
-
-      int port = Integer.parseInt(parts[1]);
-      DstoreInfo dstoreInfo = new DstoreInfo(port, socket);
-
-      connectedDstores.put(port, dstoreInfo);
-      System.out.println("Dstore joined on port " + port);
-
-      // Monitor connection
-      executorService.submit(() -> monitorDstoreConnection(port, dstoreInfo));
-
-      // Trigger rebalance if we have enough Dstores
-      if (connectedDstores.size() >= replicationFactor) {
-        executorService.submit(this::performRebalance);
-      }
-    } catch (Exception e) {
-      System.err.println("Error processing Dstore join: " + e.getMessage());
-      try {
-        socket.close();
-      } catch (IOException ex) {
-        System.err.println("Error closing Dstore socket: " + ex.getMessage());
-      }
-    }
-  }
-
-  private void monitorDstoreConnection(int port, DstoreInfo dstoreInfo) {
-    try {
-      BufferedReader reader = dstoreInfo.getReader();
-      String line;
-      while ((line = reader.readLine()) != null) {
-        System.out.println("Message from Dstore " + port + ": " + line);
-        handleDstoreMessage(port, line);
+      BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+      String message;
+      while ((message = reader.readLine()) != null) {
+        ControllerLogger.getInstance().messageReceived(socket, message);
+        processDstoreMessage(socket, message);
       }
     } catch (IOException e) {
-      // Connection lost
-      connectedDstores.remove(port);
-      try {
-        dstoreInfo.getSocket().close();
-      } catch (IOException ex) {
-        System.err.println("Error closing Dstore socket: " + ex.getMessage());
-      }
-
-      // Remove this Dstore from all files
-      for (String filename : fileIndex.getCompleteFiles()) {
-        fileIndex.removeDstoreFromFile(filename, port);
-      }
-
-      // Trigger rebalance if we still have enough Dstores
-      if (connectedDstores.size() >= replicationFactor) {
-        executorService.submit(this::performRebalance);
-      }
+      // Socket connection lost
+      handleDstoreDisconnection(socket);
     }
   }
 
-  private void handleClientRequest(Socket socket, String firstLine, BufferedReader reader) {
+  private void processDstoreMessage(Socket socket, String message) {
+    String[] parts = message.split(" ");
+    String command = parts[0];
+
+    if (command.equals(Protocol.STORE_ACK_TOKEN)) {
+      String filename = parts[1];
+      handleStoreAck(filename, getDstorePort(socket));
+    } else if (command.equals(Protocol.REMOVE_ACK_TOKEN)) {
+      String filename = parts[1];
+      handleRemoveAck(filename, getDstorePort(socket));
+    } else if (command.equals(Protocol.ERROR_FILE_DOES_NOT_EXIST_TOKEN)) {
+      String filename = parts[1];
+      handleErrorFileDoesNotExist(filename, getDstorePort(socket));
+    } else if (command.equals(Protocol.LIST_TOKEN)) {
+      handleDstoreList(socket, message);
+    } else if (command.equals(Protocol.REBALANCE_COMPLETE_TOKEN)) {
+      handleRebalanceComplete(getDstorePort(socket));
+    }
+  }
+
+  private void handleJoinRequest(Socket socket, String[] parts) {
+    if (parts.length != 2) {
+      System.err.println("Invalid JOIN message format");
+      return;
+    }
+
+    try {
+      int dstorePort = Integer.parseInt(parts[1]);
+
+      synchronized (dstorePorts) {
+        if (!dstorePorts.contains(dstorePort)) {
+          dstorePorts.add(dstorePort);
+          dstoreConnections.put(dstorePort, socket);
+          ControllerLogger.getInstance().dstoreJoined(socket, dstorePort);
+
+          // Trigger rebalance if we now have enough Dstores
+          if (dstorePorts.size() == replicationFactor && !fileIndex.isEmpty()) {
+            new Thread(this::performRebalance).start();
+          }
+        }
+      }
+    } catch (NumberFormatException e) {
+      System.err.println("Invalid port number in JOIN message");
+    }
+  }
+
+  private void handleClientRequest(Socket socket, String message) {
     try {
       PrintWriter writer = new PrintWriter(socket.getOutputStream(), true);
-      processClientMessage(socket, firstLine, reader, writer);
-    } catch (IOException e) {
+      String[] parts = message.split(" ");
+      String command = parts[0];
+
+      // Wait if rebalance is in progress
+      while (rebalanceInProgress.get()) {
+        Thread.sleep(100);
+      }
+
+      // Check if we have enough Dstores for most operations
+      if (!command.equals(Protocol.LIST_TOKEN) && dstorePorts.size() < replicationFactor) {
+        String response = Protocol.ERROR_NOT_ENOUGH_DSTORES_TOKEN;
+        writer.println(response);
+        ControllerLogger.getInstance().messageSent(socket, response);
+        return;
+      }
+
+      if (command.equals(Protocol.STORE_TOKEN)) {
+        handleStoreRequest(socket, writer, parts);
+      } else if (command.equals(Protocol.LOAD_TOKEN)) {
+        handleLoadRequest(socket, writer, parts);
+      } else if (command.equals(Protocol.RELOAD_TOKEN)) {
+        handleReloadRequest(socket, writer, parts);
+      } else if (command.equals(Protocol.LIST_TOKEN)) {
+        handleListRequest(socket, writer);
+      } else if (command.equals(Protocol.REMOVE_TOKEN)) {
+        handleRemoveRequest(socket, writer, parts);
+      }
+    } catch (IOException | InterruptedException e) {
       System.err.println("Error handling client request: " + e.getMessage());
+    }
+  }
+
+  private void handleStoreRequest(Socket socket, PrintWriter writer, String[] parts) {
+    if (parts.length != 3) {
+      System.err.println("Invalid STORE message format");
+      return;
+    }
+
+    String filename = parts[1];
+    long filesize;
+
+    try {
+      filesize = Long.parseLong(parts[2]);
+    } catch (NumberFormatException e) {
+      System.err.println("Invalid filesize in STORE message");
+      return;
+    }
+
+    // Check if file already exists
+    synchronized (fileIndex) {
+      if (fileIndex.containsKey(filename) || fileStates.containsKey(filename)) {
+        String response = Protocol.ERROR_FILE_ALREADY_EXISTS_TOKEN;
+        writer.println(response);
+        ControllerLogger.getInstance().messageSent(socket, response);
+        return;
+      }
+
+      // Mark file as "store in progress"
+      fileStates.put(filename, FileState.STORE_IN_PROGRESS);
+    }
+
+    // Select R Dstores with least files
+    List<Integer> selectedDstores = selectDstoresForStore();
+
+    // Create store operation
+    StoreOperation storeOp = new StoreOperation(socket, filename, filesize, selectedDstores);
+    storeOperations.put(filename, storeOp);
+
+    // Send STORE_TO message to client
+    StringBuilder dstoreList = new StringBuilder();
+    for (int dstore : selectedDstores) {
+      dstoreList.append(dstore).append(" ");
+    }
+
+    String response = Protocol.STORE_TO_TOKEN + " " + dstoreList.toString().trim();
+    writer.println(response);
+    ControllerLogger.getInstance().messageSent(socket, response);
+
+    // Set timeout for store operation
+    scheduleStoreTimeout(filename);
+  }
+
+  private void handleStoreAck(String filename, int dstorePort) {
+    StoreOperation storeOp = storeOperations.get(filename);
+    if (storeOp == null) {
+      return; // Store operation no longer exists
+    }
+
+    storeOp.addAck(dstorePort);
+
+    // Check if we've received all expected ACKs
+    if (storeOp.isComplete()) {
+      // Update file index and state
+      synchronized (fileIndex) {
+        fileIndex.put(filename, new ArrayList<>(storeOp.getSelectedDstores()));
+        fileSizes.put(filename, storeOp.getFilesize());
+        fileStates.put(filename, FileState.STORE_COMPLETE);
+      }
+
+      // Send STORE_COMPLETE to client
       try {
-        socket.close();
-      } catch (IOException ex) {
-        System.err.println("Error closing client socket: " + ex.getMessage());
+        PrintWriter writer = new PrintWriter(storeOp.getClientSocket().getOutputStream(), true);
+        String response = Protocol.STORE_COMPLETE_TOKEN;
+        writer.println(response);
+        ControllerLogger.getInstance().messageSent(storeOp.getClientSocket(), response);
+      } catch (IOException e) {
+        System.err.println("Error sending STORE_COMPLETE: " + e.getMessage());
       }
+
+      // Remove the operation
+      storeOperations.remove(filename);
     }
   }
 
-  private void processClientMessage(Socket socket, String message, BufferedReader reader, PrintWriter writer) {
-    synchronized (rebalanceLock) {
-      while (rebalanceInProgress) {
-        try {
-          rebalanceLock.wait();
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
+  private void scheduleStoreTimeout(String filename) {
+    ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
+    scheduler.schedule(() -> {
+      StoreOperation storeOp = storeOperations.get(filename);
+      if (storeOp != null && !storeOp.isComplete()) {
+        // Timeout occurred, remove operation and file state
+        storeOperations.remove(filename);
+        fileStates.remove(filename);
+        System.err.println("Store operation timeout for file: " + filename);
       }
-    }
+    }, timeout, TimeUnit.MILLISECONDS);
+  }
 
-    if (connectedDstores.size() < replicationFactor) {
-      writer.println(Protocol.ERROR_NOT_ENOUGH_DSTORES_TOKEN);
+  private void handleLoadRequest(Socket socket, PrintWriter writer, String[] parts) {
+    if (parts.length != 2) {
+      System.err.println("Invalid LOAD message format");
       return;
     }
 
-    String[] parts = message.split(" ");
-    String command = parts[0];
+    String filename = parts[1];
 
-    switch (command) {
-      case Protocol.LIST_TOKEN:
-        handleListRequest(writer);
-        break;
-      case Protocol.STORE_TOKEN:
-        if (parts.length >= 3) {
-          String filename = parts[1];
-          int filesize = Integer.parseInt(parts[2]);
-          System.out.println("Handling STORE request for " + filename + " (" + filesize + " bytes)");
-          handleStoreRequest(socket, writer, filename, filesize);
-        }
-        break;
-      case Protocol.LOAD_TOKEN:
-        if (parts.length >= 2) {
-          handleLoadRequest(socket, writer, parts[1]);
-        }
-        break;
-      case Protocol.RELOAD_TOKEN:
-        if (parts.length >= 2) {
-          handleReloadRequest(socket, writer, parts[1]);
-        }
-        break;
-      case Protocol.REMOVE_TOKEN:
-        if (parts.length >= 2) {
-          handleRemoveRequest(socket, writer, parts[1]);
-        }
-        break;
-      default:
-        System.err.println("Unhandled client message: " + message);
+    // Check if file exists and is in "store complete" state
+    synchronized (fileIndex) {
+      if (!fileIndex.containsKey(filename) ||
+          fileStates.getOrDefault(filename, FileState.NONE) != FileState.STORE_COMPLETE) {
+        String response = Protocol.ERROR_FILE_DOES_NOT_EXIST_TOKEN;
+        writer.println(response);
+        ControllerLogger.getInstance().messageSent(socket, response);
+        return;
+      }
+
+      // Select a Dstore to load from
+      List<Integer> availableDstores = fileIndex.get(filename);
+      int selectedDstore = availableDstores.get(0); // Simple selection strategy
+
+      // Create reload state to track remaining Dstores if needed
+      List<Integer> remainingDstores = new ArrayList<>(availableDstores);
+      remainingDstores.remove(Integer.valueOf(selectedDstore));
+      reloadStates.put(socket, new ReloadState(filename, remainingDstores));
+
+      // Send LOAD_FROM message to client
+      long filesize = fileSizes.get(filename);
+      String response = Protocol.LOAD_FROM_TOKEN + " " + selectedDstore + " " + filesize;
+      writer.println(response);
+      ControllerLogger.getInstance().messageSent(socket, response);
     }
   }
 
-  private void handleListRequest(PrintWriter writer) {
-    List<String> files = fileIndex.getCompleteFiles();
-    StringBuilder response = new StringBuilder(Protocol.LIST_TOKEN);
-
-    for (String filename : files) {
-      response.append(" ").append(filename);
-    }
-
-    writer.println(response.toString());
-  }
-
-  private void handleStoreRequest(Socket socket, PrintWriter writer, String filename, int filesize) {
-    System.out.println("Handling STORE request for " + filename);
-
-    if (fileIndex.fileExists(filename)) {
-      writer.println(Protocol.ERROR_FILE_ALREADY_EXISTS_TOKEN);
-      System.out.println("File " + filename + " already exists, sending error");
+  private void handleReloadRequest(Socket socket, PrintWriter writer, String[] parts) {
+    if (parts.length != 2) {
+      System.err.println("Invalid RELOAD message format");
       return;
     }
 
-    fileIndex.addFile(filename, filesize);
+    String filename = parts[1];
+    ReloadState reloadState = reloadStates.get(socket);
 
-    // Select Dstores for storage
-    List<Integer> selectedDstores = selectDstoresForStorage(filesize);
-
-    if (selectedDstores.size() < replicationFactor) {
-      fileIndex.removeFile(filename);
-      writer.println(Protocol.ERROR_NOT_ENOUGH_DSTORES_TOKEN);
-      System.out.println("Not enough Dstores available, sending error");
+    if (reloadState == null || !reloadState.getFilename().equals(filename)) {
+      System.err.println("No valid reload state for file: " + filename);
       return;
     }
 
-    // Build the STORE_TO response
-    StringBuilder response = new StringBuilder(Protocol.STORE_TO_TOKEN);
-    for (int port : selectedDstores) {
-      response.append(" ").append(port);
-      fileIndex.addDstoreForFile(filename, port);
-    }
+    List<Integer> remainingDstores = reloadState.getRemainingDstores();
 
-    System.out.println("Sending to client: " + response.toString());
-    writer.println(response.toString());
-    writer.flush(); // Important to flush the buffer
-
-    // Set up for waiting for ACKs
-    String operationId = "store:" + filename;
-    CountDownLatch latch = new CountDownLatch(replicationFactor);
-    operationLatches.put(operationId, latch);
-    acknowledgedDstores.put(operationId, ConcurrentHashMap.newKeySet());
-
-    // Wait for ACKs in a separate thread
-    // This is in the handleStoreRequest method in Controller.java, near the end
-// Make sure we're correctly handling the STORE_COMPLETE message:
-
-    executorService.submit(() -> {
-      try {
-        System.out.println("Waiting for " + replicationFactor + " STORE_ACK messages for " + filename);
-        boolean completed = latch.await(timeout, TimeUnit.MILLISECONDS);
-
-        Set<Integer> acks = acknowledgedDstores.getOrDefault(operationId, Collections.emptySet());
-        System.out.println("Received " + acks.size() + "/" + replicationFactor + " STORE_ACK messages for " + filename);
-
-        if (completed && acks.size() >= replicationFactor) {
-          fileIndex.markStoreComplete(filename);
-          System.out.println("Sending STORE_COMPLETE to client for " + filename);
-
-          try {
-            // Make sure the socket is still open
-            if (!socket.isClosed() && socket.isConnected()) {
-              PrintWriter clientWriter = new PrintWriter(socket.getOutputStream(), true);
-              clientWriter.println(Protocol.STORE_COMPLETE_TOKEN);
-              System.out.println("STORE_COMPLETE sent to client");
-            } else {
-              System.err.println("Socket closed or disconnected, cannot send STORE_COMPLETE");
-            }
-          } catch (IOException e) {
-            System.err.println("Error sending STORE_COMPLETE: " + e.getMessage());
-            e.printStackTrace();
-          }
-        } else {
-          // Not enough ACKs received within timeout
-          System.out.println("Did not receive enough STORE_ACK messages for " + filename);
-          fileIndex.removeFile(filename);
-        }
-      } catch (Exception e) {
-        System.err.println("Error in STORE_ACK processing: " + e.getMessage());
-        e.printStackTrace();
-      } finally {
-        operationLatches.remove(operationId);
-        acknowledgedDstores.remove(operationId);
-      }
-    });
-  }
-
-  private void handleLoadRequest(Socket socket, PrintWriter writer, String filename) {
-    if (!fileIndex.fileExists(filename) ||
-        fileIndex.getFileState(filename) != FileIndex.FileState.STORE_COMPLETE) {
-      writer.println(Protocol.ERROR_FILE_DOES_NOT_EXIST_TOKEN);
-      return;
-    }
-
-    Set<Integer> dstores = fileIndex.getDstoresForFile(filename);
-    if (dstores.isEmpty()) {
-      writer.println(Protocol.ERROR_FILE_DOES_NOT_EXIST_TOKEN);
-      return;
-    }
-
-    int filesize = fileIndex.getFileSize(filename);
-    String clientId = String.valueOf(socket.hashCode());
-
-    // Track which Dstores have been used for load balancing
-    loadBalanceTracker.putIfAbsent(clientId, new HashSet<>());
-    Set<Integer> usedDstores = loadBalanceTracker.get(clientId);
-
-    // Select a Dstore that hasn't been used yet
-    int selectedDstore = -1;
-    for (int dstore : dstores) {
-      if (!usedDstores.contains(dstore)) {
-        selectedDstore = dstore;
-        usedDstores.add(dstore);
-        break;
-      }
-    }
-
-    if (selectedDstore == -1 && !dstores.isEmpty()) {
-      // If all Dstores have been used, select any available one
-      selectedDstore = dstores.iterator().next();
-    }
-
-    if (selectedDstore != -1) {
-      writer.println(Protocol.LOAD_FROM_TOKEN + " " + selectedDstore + " " + filesize);
+    if (remainingDstores.isEmpty()) {
+      // No more Dstores to try, send error
+      String response = Protocol.ERROR_LOAD_TOKEN;
+      writer.println(response);
+      ControllerLogger.getInstance().messageSent(socket, response);
+      reloadStates.remove(socket);
     } else {
-      writer.println(Protocol.ERROR_FILE_DOES_NOT_EXIST_TOKEN);
+      // Try next Dstore
+      int nextDstore = remainingDstores.remove(0);
+      long filesize = fileSizes.get(filename);
+      String response = Protocol.LOAD_FROM_TOKEN + " " + nextDstore + " " + filesize;
+      writer.println(response);
+      ControllerLogger.getInstance().messageSent(socket, response);
     }
   }
 
-  private void handleReloadRequest(Socket socket, PrintWriter writer, String filename) {
-    if (!fileIndex.fileExists(filename) ||
-        fileIndex.getFileState(filename) != FileIndex.FileState.STORE_COMPLETE) {
-      writer.println(Protocol.ERROR_FILE_DOES_NOT_EXIST_TOKEN);
+  private void handleListRequest(Socket socket, PrintWriter writer) {
+    if (dstorePorts.size() < replicationFactor) {
+      String response = Protocol.ERROR_NOT_ENOUGH_DSTORES_TOKEN;
+      writer.println(response);
+      ControllerLogger.getInstance().messageSent(socket, response);
       return;
     }
 
-    int filesize = fileIndex.getFileSize(filename);
-    Set<Integer> dstores = fileIndex.getDstoresForFile(filename);
-    String clientId = String.valueOf(socket.hashCode());
-
-    // Track which Dstores have been tried
-    loadBalanceTracker.putIfAbsent(clientId, new HashSet<>());
-    Set<Integer> usedDstores = loadBalanceTracker.get(clientId);
-
-    // Find an untried Dstore
-    int selectedDstore = -1;
-    for (int dstore : dstores) {
-      if (!usedDstores.contains(dstore)) {
-        selectedDstore = dstore;
-        usedDstores.add(dstore);
-        break;
-      }
-    }
-
-    if (selectedDstore != -1) {
-      writer.println(Protocol.LOAD_FROM_TOKEN + " " + selectedDstore + " " + filesize);
-    } else if (usedDstores.size() >= dstores.size()) {
-      // We've tried all available Dstores
-      writer.println(Protocol.ERROR_LOAD_TOKEN);
-    } else {
-      // Should never happen, but just in case
-      writer.println(Protocol.ERROR_LOAD_TOKEN);
-    }
-  }
-
-  private void handleRemoveRequest(Socket socket, PrintWriter writer, String filename) {
-    if (!fileIndex.fileExists(filename) ||
-        fileIndex.getFileState(filename) != FileIndex.FileState.STORE_COMPLETE) {
-      writer.println(Protocol.ERROR_FILE_DOES_NOT_EXIST_TOKEN);
-      return;
-    }
-
-    fileIndex.startFileRemoval(filename);
-
-    Set<Integer> dstores = fileIndex.getDstoresForFile(filename);
-    if (dstores.isEmpty()) {
-      fileIndex.removeFile(filename);
-      writer.println(Protocol.REMOVE_COMPLETE_TOKEN);
-      return;
-    }
-
-    // Send REMOVE to all Dstores
-    for (int port : dstores) {
-      DstoreInfo dstore = connectedDstores.get(port);
-      if (dstore != null) {
-        try {
-          dstore.getWriter().println(Protocol.REMOVE_TOKEN + " " + filename);
-        } catch (Exception e) {
-          // Dstore connection issue
-          System.err.println("Error sending REMOVE to Dstore " + port + ": " + e.getMessage());
+    // Get list of files in "store complete" state
+    List<String> completeFiles = new ArrayList<>();
+    synchronized (fileIndex) {
+      for (String filename : fileIndex.keySet()) {
+        if (fileStates.getOrDefault(filename, FileState.NONE) == FileState.STORE_COMPLETE) {
+          completeFiles.add(filename);
         }
       }
     }
 
-    // Set up for tracking ACKs
-    String operationId = "remove:" + filename;
-    CountDownLatch latch = new CountDownLatch(dstores.size());
-    operationLatches.put(operationId, latch);
-    acknowledgedDstores.put(operationId, ConcurrentHashMap.newKeySet());
-    // Wait for ACKs or timeout
-    executorService.submit(() -> {
+    // Send LIST response
+    StringBuilder fileList = new StringBuilder(Protocol.LIST_TOKEN);
+    if (!completeFiles.isEmpty()) {
+      fileList.append(" ");
+      for (String filename : completeFiles) {
+        fileList.append(filename).append(" ");
+      }
+    }
+
+    String response = fileList.toString().trim();
+    writer.println(response);
+    ControllerLogger.getInstance().messageSent(socket, response);
+  }
+
+  private void handleRemoveRequest(Socket socket, PrintWriter writer, String[] parts) {
+    if (parts.length != 2) {
+      System.err.println("Invalid REMOVE message format");
+      return;
+    }
+
+    String filename = parts[1];
+
+    // Check if file exists and is in "store complete" state
+    synchronized (fileIndex) {
+      if (!fileIndex.containsKey(filename) ||
+          fileStates.getOrDefault(filename, FileState.NONE) != FileState.STORE_COMPLETE) {
+        String response = Protocol.ERROR_FILE_DOES_NOT_EXIST_TOKEN;
+        writer.println(response);
+        ControllerLogger.getInstance().messageSent(socket, response);
+        return;
+      }
+
+      // Mark file as "remove in progress"
+      fileStates.put(filename, FileState.REMOVE_IN_PROGRESS);
+
+      // Create remove operation
+      List<Integer> dstoresToRemove = new ArrayList<>(fileIndex.get(filename));
+      RemoveOperation removeOp = new RemoveOperation(socket, filename, dstoresToRemove);
+      removeOperations.put(filename, removeOp);
+
+      // Send REMOVE to all Dstores that have the file
+      for (int dstorePort : dstoresToRemove) {
+        sendRemoveRequest(dstorePort, filename);
+      }
+
+      // Set timeout for remove operation
+      scheduleRemoveTimeout(filename);
+    }
+  }
+
+  private void sendRemoveRequest(int dstorePort, String filename) {
+    Socket dstoreSocket = dstoreConnections.get(dstorePort);
+    if (dstoreSocket == null) {
+      System.err.println("No socket for Dstore port: " + dstorePort);
+      return;
+    }
+
+    try {
+      PrintWriter writer = new PrintWriter(dstoreSocket.getOutputStream(), true);
+      String message = Protocol.REMOVE_TOKEN + " " + filename;
+      writer.println(message);
+      ControllerLogger.getInstance().messageSent(dstoreSocket, message);
+    } catch (IOException e) {
+      System.err.println("Error sending REMOVE to Dstore: " + e.getMessage());
+    }
+  }
+
+  private void handleRemoveAck(String filename, int dstorePort) {
+    RemoveOperation removeOp = removeOperations.get(filename);
+    if (removeOp == null) {
+      return; // Remove operation no longer exists
+    }
+
+    removeOp.addAck(dstorePort);
+
+    // Check if we've received all expected ACKs
+    if (removeOp.isComplete()) {
+      // Update file index and state
+      synchronized (fileIndex) {
+        fileIndex.remove(filename);
+        fileSizes.remove(filename);
+        fileStates.remove(filename);
+      }
+
+      // Send REMOVE_COMPLETE to client
       try {
-        boolean completed = latch.await(timeout, TimeUnit.MILLISECONDS);
+        PrintWriter writer = new PrintWriter(removeOp.getClientSocket().getOutputStream(), true);
+        String response = Protocol.REMOVE_COMPLETE_TOKEN;
+        writer.println(response);
+        ControllerLogger.getInstance().messageSent(removeOp.getClientSocket(), response);
+      } catch (IOException e) {
+        System.err.println("Error sending REMOVE_COMPLETE: " + e.getMessage());
+      }
 
-        // Always send REMOVE_COMPLETE to client
-        try {
-          PrintWriter clientWriter = new PrintWriter(socket.getOutputStream(), true);
-          clientWriter.println(Protocol.REMOVE_COMPLETE_TOKEN);
-        } catch (IOException e) {
-          System.err.println("Error sending REMOVE_COMPLETE: " + e.getMessage());
-        }
+      // Remove the operation
+      removeOperations.remove(filename);
+    }
+  }
 
-        // If all Dstores acknowledged, remove the file from index
-        if (completed && acknowledgedDstores.getOrDefault(operationId, Collections.emptySet()).size() >= dstores.size()) {
-          fileIndex.removeFile(filename);
-        }
-        // If not all ACKs received, file stays in "remove in progress" state for future rebalance
+  private void handleErrorFileDoesNotExist(String filename, int dstorePort) {
+    // For remove operations, treat this as a successful removal
+    handleRemoveAck(filename, dstorePort);
+  }
+
+  private void scheduleRemoveTimeout(String filename) {
+    ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
+    scheduler.schedule(() -> {
+      RemoveOperation removeOp = removeOperations.get(filename);
+      if (removeOp != null && !removeOp.isComplete()) {
+        System.err.println("Remove operation timeout for file: " + filename);
+        // The remove operation will stay in progress until a rebalance operation
+      }
+    }, timeout, TimeUnit.MILLISECONDS);
+  }
+
+  private void performRebalance() {
+    System.out.println("Starting rebalance operation");
+
+    // Make sure we're not in the middle of any store/remove operation
+    while (storeOperations.size() > 0 || removeOperations.size() > 0) {
+      try {
+        Thread.sleep(100);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
-      } finally {
-        operationLatches.remove(operationId);
-        acknowledgedDstores.remove(operationId);
+        return;
       }
-    });
+    }
+
+    synchronized (dstorePorts) {
+      if (dstorePorts.size() < replicationFactor) {
+        rebalanceInProgress.set(false);
+        return;
+      }
+
+      // Step 1: Ask each Dstore for its list of files
+      rebalancingDstores.clear();
+      rebalancingDstores.addAll(dstorePorts);
+      dstoreFiles.clear();
+      rebalanceCompletedCount.set(0);
+
+      for (int dstorePort : dstorePorts) {
+        sendListRequest(dstorePort);
+      }
+
+      // Wait for all LIST responses or timeout
+      long startTime = System.currentTimeMillis();
+      while (dstoreFiles.size() < dstorePorts.size() &&
+          System.currentTimeMillis() - startTime < timeout) {
+        try {
+          Thread.sleep(100);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          rebalanceInProgress.set(false);
+          return;
+        }
+      }
+
+      // If not all Dstores responded, remove them from consideration
+      List<Integer> unresponsiveDstores = new ArrayList<>(rebalancingDstores);
+      unresponsiveDstores.removeAll(dstoreFiles.keySet());
+
+      for (int dstorePort : unresponsiveDstores) {
+        handleDstoreDisconnection(dstoreConnections.get(dstorePort));
+      }
+
+      // Step 2 & 3: Calculate rebalance operations and send commands
+      if (dstoreFiles.size() >= replicationFactor) {
+        calculateAndSendRebalanceCommands();
+
+        // Wait for REBALANCE_COMPLETE or timeout
+        startTime = System.currentTimeMillis();
+        while (rebalanceCompletedCount.get() < dstoreFiles.size() &&
+            System.currentTimeMillis() - startTime < timeout) {
+          try {
+            Thread.sleep(100);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            break;
+          }
+        }
+      }
+
+      // Clean up and finish
+      rebalanceInProgress.set(false);
+      System.out.println("Rebalance operation completed");
+    }
   }
 
-  private void handleDstoreMessage(int port, String message) {
+  private void sendListRequest(int dstorePort) {
+    Socket dstoreSocket = dstoreConnections.get(dstorePort);
+    if (dstoreSocket == null) {
+      return;
+    }
+
+    try {
+      PrintWriter writer = new PrintWriter(dstoreSocket.getOutputStream(), true);
+      String message = Protocol.LIST_TOKEN;
+      writer.println(message);
+      ControllerLogger.getInstance().messageSent(dstoreSocket, message);
+    } catch (IOException e) {
+      System.err.println("Error sending LIST to Dstore: " + e.getMessage());
+    }
+  }
+
+  private void handleDstoreList(Socket socket, String message) {
+    int dstorePort = getDstorePort(socket);
     String[] parts = message.split(" ");
-    String command = parts[0];
 
-    switch (command) {
-      case Protocol.STORE_ACK_TOKEN:
-        if (parts.length >= 2) {
-          String filename = parts[1];
-          System.out.println("Received STORE_ACK from port " + port + " for file " + filename);
-          handleStoreAck(filename, port);
-        }
-        break;
-      case Protocol.REMOVE_ACK_TOKEN:
-      case Protocol.ERROR_FILE_DOES_NOT_EXIST_TOKEN:
-        if (parts.length >= 2) {
-          String filename = parts[1];
-          handleRemoveAck(filename, port);
-        }
-        break;
-      case Protocol.LIST_TOKEN:
-        handleListResponse(port, parts);
-        break;
-      case Protocol.REBALANCE_COMPLETE_TOKEN:
-        handleRebalanceComplete(port);
-        break;
-      default:
-        System.out.println("Unhandled Dstore message: " + message);
-    }
-  }
-
-  private void handleStoreAck(String filename, int port) {
-    String operationId = "store:" + filename;
-    CountDownLatch latch = operationLatches.get(operationId);
-    Set<Integer> acks = acknowledgedDstores.get(operationId);
-
-    System.out.println("Processing STORE_ACK for " + filename + " from port " + port);
-
-    if (latch != null && acks != null) {
-      boolean added = acks.add(port);
-      System.out.println("Added port " + port + " to acknowledged ports for " + filename + ": " + added);
-      System.out.println("Current count: " + acks.size() + "/" + replicationFactor);
-      latch.countDown();
-      System.out.println("Latch count now: " + latch.getCount());
-    } else {
-      System.out.println("Latch or acks set is null for " + filename);
-    }
-  }
-
-  private void handleRemoveAck(String filename, int port) {
-    // Remove the file from this Dstore in the index
-    fileIndex.removeDstoreFromFile(filename, port);
-
-    String operationId = "remove:" + filename;
-    CountDownLatch latch = operationLatches.get(operationId);
-    Set<Integer> acks = acknowledgedDstores.get(operationId);
-
-    if (latch != null && acks != null) {
-      acks.add(port);
-      latch.countDown();
-    }
-  }
-
-  private void handleListResponse(int port, String[] parts) {
-    Set<String> files = new HashSet<>();
+    List<String> files = new ArrayList<>();
     for (int i = 1; i < parts.length; i++) {
       files.add(parts[i]);
     }
 
-    // Update our knowledge of what files this Dstore has
-    for (String file : fileIndex.getCompleteFiles()) {
-      if (files.contains(file)) {
-        fileIndex.addDstoreForFile(file, port);
-      } else {
-        fileIndex.removeDstoreFromFile(file, port);
+    dstoreFiles.put(dstorePort, files);
+  }
+
+  private void calculateAndSendRebalanceCommands() {
+    // Step 1: Build current file allocation
+    Map<String, List<Integer>> currentAllocation = new HashMap<>();
+
+    for (Map.Entry<Integer, List<String>> entry : dstoreFiles.entrySet()) {
+      int dstorePort = entry.getKey();
+      List<String> files = entry.getValue();
+
+      for (String file : files) {
+        if (!currentAllocation.containsKey(file)) {
+          currentAllocation.put(file, new ArrayList<>());
+        }
+        currentAllocation.get(file).add(dstorePort);
       }
+    }
+
+    // Step 2: Update the file index based on current allocation
+    synchronized (fileIndex) {
+      // Remove files that no longer exist on any Dstore
+      fileIndex.keySet().retainAll(currentAllocation.keySet());
+
+      // Update file allocations
+      for (Map.Entry<String, List<Integer>> entry : currentAllocation.entrySet()) {
+        String file = entry.getKey();
+        List<Integer> dstores = entry.getValue();
+
+        if (fileIndex.containsKey(file)) {
+          fileIndex.put(file, dstores);
+        } else if (fileStates.getOrDefault(file, FileState.NONE) == FileState.NONE) {
+          // This is a file on Dstores that's not in our index - remove it
+          for (int dstorePort : dstores) {
+            sendRemoveRequest(dstorePort, file);
+          }
+        }
+      }
+    }
+
+    // Step 3: Calculate target allocation for even distribution
+    Map<String, List<Integer>> targetAllocation = calculateTargetAllocation(currentAllocation);
+
+    // Step 4: Calculate rebalance operations for each Dstore
+    Map<Integer, RebalanceCommand> rebalanceCommands = new HashMap<>();
+
+    for (int dstorePort : dstoreFiles.keySet()) {
+      rebalanceCommands.put(dstorePort, new RebalanceCommand());
+    }
+
+    // Calculate files to send
+    for (Map.Entry<String, List<Integer>> entry : targetAllocation.entrySet()) {
+      String file = entry.getKey();
+      List<Integer> targetDstores = entry.getValue();
+      List<Integer> currentDstores = currentAllocation.getOrDefault(file, new ArrayList<>());
+
+      // Identify Dstores that need to receive the file
+      List<Integer> dstoresToReceive = new ArrayList<>(targetDstores);
+      dstoresToReceive.removeAll(currentDstores);
+
+      // If file needs to be sent to additional Dstores
+      if (!dstoresToReceive.isEmpty() && !currentDstores.isEmpty()) {
+        // Pick a source Dstore that has the file
+        int sourceDstore = currentDstores.get(0);
+
+        // Add to rebalance command
+        rebalanceCommands.get(sourceDstore).addFileToSend(file, dstoresToReceive);
+      }
+    }
+
+    // Calculate files to remove
+    for (Map.Entry<Integer, List<String>> entry : dstoreFiles.entrySet()) {
+      int dstorePort = entry.getKey();
+      List<String> files = entry.getValue();
+
+      for (String file : files) {
+        if (targetAllocation.containsKey(file)) {
+          List<Integer> targetDstores = targetAllocation.get(file);
+          if (!targetDstores.contains(dstorePort)) {
+            rebalanceCommands.get(dstorePort).addFileToRemove(file);
+          }
+        } else {
+          // File not in target allocation, should be removed
+          rebalanceCommands.get(dstorePort).addFileToRemove(file);
+        }
+      }
+    }
+
+    // Step 5: Send rebalance commands to each Dstore
+    for (Map.Entry<Integer, RebalanceCommand> entry : rebalanceCommands.entrySet()) {
+      int dstorePort = entry.getKey();
+      RebalanceCommand command = entry.getValue();
+
+      sendRebalanceCommand(dstorePort, command);
     }
   }
 
-  private void handleRebalanceComplete(int port) {
-    System.out.println("Dstore " + port + " completed rebalance");
+  private Map<String, List<Integer>> calculateTargetAllocation(Map<String, List<Integer>> currentAllocation) {
+    Map<String, List<Integer>> targetAllocation = new HashMap<>();
+
+    // Only include files in "store complete" state
+    List<String> completeFiles = new ArrayList<>();
+    synchronized (fileIndex) {
+      for (String file : currentAllocation.keySet()) {
+        if (fileStates.getOrDefault(file, FileState.NONE) == FileState.STORE_COMPLETE) {
+          completeFiles.add(file);
+        }
+      }
+    }
+
+    // If no files, return empty allocation
+    if (completeFiles.isEmpty()) {
+      return targetAllocation;
+    }
+
+    // Calculate target number of files per Dstore
+    int totalDstores = dstoreFiles.size();
+    int totalFiles = completeFiles.size();
+    int totalReplicas = totalFiles * replicationFactor;
+    int minFilesPerDstore = totalReplicas / totalDstores;
+    int remainingFiles = totalReplicas % totalDstores;
+
+    // Assign files to Dstores
+    List<Integer> dstorePorts = new ArrayList<>(dstoreFiles.keySet());
+    Collections.sort(dstorePorts); // Sort for deterministic allocation
+
+    for (String file : completeFiles) {
+      List<Integer> assignedDstores = new ArrayList<>();
+      targetAllocation.put(file, assignedDstores);
+
+      // Try to keep existing allocations where possible
+      List<Integer> currentDstores = currentAllocation.getOrDefault(file, new ArrayList<>());
+
+      // First, add Dstores that already have the file (up to R)
+      for (int dstore : currentDstores) {
+        if (assignedDstores.size() < replicationFactor && dstorePorts.contains(dstore)) {
+          assignedDstores.add(dstore);
+        }
+      }
+
+      // Then add more Dstores as needed to reach R replicas
+      if (assignedDstores.size() < replicationFactor) {
+        // Count files per Dstore for load balancing
+        Map<Integer, Integer> filesPerDstore = new HashMap<>();
+        for (List<Integer> dstores : targetAllocation.values()) {
+          for (int dstore : dstores) {
+            filesPerDstore.put(dstore, filesPerDstore.getOrDefault(dstore, 0) + 1);
+          }
+        }
+
+        // Add Dstores with fewer files
+        List<Integer> candidateDstores = new ArrayList<>(dstorePorts);
+        candidateDstores.removeAll(assignedDstores);
+
+        // Sort by number of files (ascending)
+        candidateDstores.sort(Comparator.comparingInt(d -> filesPerDstore.getOrDefault(d, 0)));
+
+        // Add enough Dstores to reach R replicas
+        for (int dstore : candidateDstores) {
+          if (assignedDstores.size() < replicationFactor) {
+            assignedDstores.add(dstore);
+            filesPerDstore.put(dstore, filesPerDstore.getOrDefault(dstore, 0) + 1);
+          } else {
+            break;
+          }
+        }
+      }
+    }
+
+    return targetAllocation;
   }
 
-  private synchronized void performRebalance() {
-    if (connectedDstores.size() < replicationFactor) {
-      System.out.println("Not enough Dstores for rebalancing");
+  private void sendRebalanceCommand(int dstorePort, RebalanceCommand command) {
+    Socket dstoreSocket = dstoreConnections.get(dstorePort);
+    if (dstoreSocket == null) {
       return;
     }
 
-    synchronized (rebalanceLock) {
-      if (rebalanceInProgress) {
-        return;
+    try {
+      PrintWriter writer = new PrintWriter(dstoreSocket.getOutputStream(), true);
+      String message = Protocol.REBALANCE_TOKEN + " " + command.toString();
+      writer.println(message);
+      ControllerLogger.getInstance().messageSent(dstoreSocket, message);
+    } catch (IOException e) {
+      System.err.println("Error sending REBALANCE to Dstore: " + e.getMessage());
+    }
+  }
+
+  private void handleRebalanceComplete(int dstorePort) {
+    rebalanceCompletedCount.incrementAndGet();
+  }
+
+  private void handleDstoreDisconnection(Socket socket) {
+    int dstorePort = getDstorePort(socket);
+    if (dstorePort == 0) {
+      return; // Not a Dstore or already removed
+    }
+
+    synchronized (dstorePorts) {
+      dstorePorts.remove(Integer.valueOf(dstorePort));
+      dstoreConnections.remove(dstorePort);
+
+      // Update file index - remove files from this Dstore
+      synchronized (fileIndex) {
+        for (Map.Entry<String, List<Integer>> entry : fileIndex.entrySet()) {
+          entry.getValue().remove(Integer.valueOf(dstorePort));
+        }
+
+        // Remove files that no longer have enough replicas
+        Iterator<Map.Entry<String, List<Integer>>> iterator = fileIndex.entrySet().iterator();
+        while (iterator.hasNext()) {
+          Map.Entry<String, List<Integer>> entry = iterator.next();
+          if (entry.getValue().isEmpty()) {
+            iterator.remove();
+            fileSizes.remove(entry.getKey());
+            fileStates.remove(entry.getKey());
+          }
+        }
       }
-      rebalanceInProgress = true;
+
+      // If we now have fewer than R Dstores, fail any ongoing operations
+      if (dstorePorts.size() < replicationFactor) {
+        failAllOperations();
+      } else {
+        // Trigger rebalance to ensure files have enough replicas
+        new Thread(this::performRebalance).start();
+      }
+    }
+  }
+
+  private void failAllOperations() {
+    // Fail all store operations
+    for (Map.Entry<String, StoreOperation> entry : storeOperations.entrySet()) {
+      String filename = entry.getKey();
+      StoreOperation storeOp = entry.getValue();
+
+      try {
+        PrintWriter writer = new PrintWriter(storeOp.getClientSocket().getOutputStream(), true);
+        String response = Protocol.ERROR_NOT_ENOUGH_DSTORES_TOKEN;
+        writer.println(response);
+        ControllerLogger.getInstance().messageSent(storeOp.getClientSocket(), response);
+      } catch (IOException e) {
+        // Ignore
+      }
+
+      fileStates.remove(filename);
+    }
+    storeOperations.clear();
+
+    // Fail all remove operations
+    for (Map.Entry<String, RemoveOperation> entry : removeOperations.entrySet()) {
+      String filename = entry.getKey();
+      RemoveOperation removeOp = entry.getValue();
+
+      try {
+        PrintWriter writer = new PrintWriter(removeOp.getClientSocket().getOutputStream(), true);
+        String response = Protocol.ERROR_NOT_ENOUGH_DSTORES_TOKEN;
+        writer.println(response);
+        ControllerLogger.getInstance().messageSent(removeOp.getClientSocket(), response);
+      } catch (IOException e) {
+        // Ignore
+      }
+
+      fileStates.put(filename, FileState.STORE_COMPLETE); // Revert state
+    }
+    removeOperations.clear();
+  }
+
+  private List<Integer> selectDstoresForStore() {
+    // Count files per Dstore
+    Map<Integer, Integer> filesPerDstore = new HashMap<>();
+    for (List<Integer> dstores : fileIndex.values()) {
+      for (int dstore : dstores) {
+        filesPerDstore.put(dstore, filesPerDstore.getOrDefault(dstore, 0) + 1);
+      }
+    }
+
+    // Sort Dstores by number of files (ascending)
+    List<Integer> sortedDstores = new ArrayList<>(dstorePorts);
+    sortedDstores.sort(Comparator.comparingInt(d -> filesPerDstore.getOrDefault(d, 0)));
+
+    // Select the R Dstores with fewest files
+    return sortedDstores.subList(0, Math.min(replicationFactor, sortedDstores.size()));
+  }
+
+  private int getDstorePort(Socket socket) {
+    for (Map.Entry<Integer, Socket> entry : dstoreConnections.entrySet()) {
+      if (entry.getValue().equals(socket)) {
+        return entry.getKey();
+      }
+    }
+    return 0; // Not found
+  }
+
+  public static void main(String[] args) {
+    if (args.length != 4) {
+      System.err.println("Usage: java Controller <port> <replication factor> <timeout> <rebalance period>");
+      return;
     }
 
     try {
-      System.out.println("Starting rebalance operation");
+      int port = Integer.parseInt(args[0]);
+      int replicationFactor = Integer.parseInt(args[1]);
+      int timeout = Integer.parseInt(args[2]);
+      int rebalancePeriod = Integer.parseInt(args[3]);
 
-      // Map to store which files each Dstore has
-      Map<Integer, Set<String>> dstoreFiles = new ConcurrentHashMap<>();
-
-      // 1. Request LIST from each Dstore
-      CountDownLatch listLatch = new CountDownLatch(connectedDstores.size());
-
-      for (Map.Entry<Integer, DstoreInfo> entry : connectedDstores.entrySet()) {
-        int dstorePort = entry.getKey();
-        dstoreFiles.put(dstorePort, new HashSet<>());
-
-        try {
-          entry.getValue().getWriter().println(Protocol.LIST_TOKEN);
-        } catch (Exception e) {
-          System.err.println("Error sending LIST to Dstore " + dstorePort + ": " + e.getMessage());
-          listLatch.countDown();
-        }
-      }
-
-      // Wait for responses or timeout
-      try {
-        listLatch.await(timeout, TimeUnit.MILLISECONDS);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-
-      // 2. Calculate target distribution
-      int totalDstores = connectedDstores.size();
-      int totalFiles = fileIndex.getCompleteFiles().size();
-      int minFilesPerDstore = (replicationFactor * totalFiles) / totalDstores;
-      int maxFilesPerDstore = (int) Math.ceil((double)(replicationFactor * totalFiles) / totalDstores);
-
-      // 3. Calculate file movements
-      Map<Integer, List<String>> filesToSend = new HashMap<>();
-      Map<Integer, List<String>> filesToRemove = new HashMap<>();
-
-      for (int port : connectedDstores.keySet()) {
-        filesToSend.put(port, new ArrayList<>());
-        filesToRemove.put(port, new ArrayList<>());
-      }
-
-      // For each file, ensure R replicas exist and are properly distributed
-      for (String filename : fileIndex.getCompleteFiles()) {
-        Set<Integer> currentDstores = fileIndex.getDstoresForFile(filename);
-
-        // If file has fewer than R replicas, add more
-        if (currentDstores.size() < replicationFactor) {
-          int neededReplicas = replicationFactor - currentDstores.size();
-          List<Integer> candidateDstores = new ArrayList<>();
-
-          for (int port : connectedDstores.keySet()) {
-            if (!currentDstores.contains(port)) {
-              candidateDstores.add(port);
-            }
-          }
-
-          // Sort candidate Dstores by current load
-          candidateDstores.sort((p1, p2) -> {
-            int size1 = dstoreFiles.getOrDefault(p1, Collections.emptySet()).size();
-            int size2 = dstoreFiles.getOrDefault(p2, Collections.emptySet()).size();
-            return Integer.compare(size1, size2);
-          });
-
-          // Select source Dstore with the file
-          if (!currentDstores.isEmpty()) {
-            int sourcePort = currentDstores.iterator().next();
-
-            // Add file movements
-            for (int i = 0; i < neededReplicas && i < candidateDstores.size(); i++) {
-              int targetPort = candidateDstores.get(i);
-              filesToSend.get(sourcePort).add(filename + " " + targetPort);
-            }
-          }
-        }
-        // If file has more than R replicas, remove excess
-        else if (currentDstores.size() > replicationFactor) {
-          int excessReplicas = currentDstores.size() - replicationFactor;
-          List<Integer> dstoreList = new ArrayList<>(currentDstores);
-
-          // Sort by load (descending)
-          dstoreList.sort((p1, p2) -> {
-            int size1 = dstoreFiles.getOrDefault(p1, Collections.emptySet()).size();
-            int size2 = dstoreFiles.getOrDefault(p2, Collections.emptySet()).size();
-            return Integer.compare(size2, size1);
-          });
-
-          // Remove from most loaded Dstores
-          for (int i = 0; i < excessReplicas; i++) {
-            int port = dstoreList.get(i);
-            filesToRemove.get(port).add(filename);
-          }
-        }
-      }
-
-      // 4. Send rebalance commands to each Dstore
-      CountDownLatch rebalanceLatch = new CountDownLatch(connectedDstores.size());
-
-      for (int port : connectedDstores.keySet()) {
-        DstoreInfo dstore = connectedDstores.get(port);
-        List<String> toSend = filesToSend.get(port);
-        List<String> toRemove = filesToRemove.get(port);
-
-        StringBuilder command = new StringBuilder(Protocol.REBALANCE_TOKEN + " ");
-
-        // Add files to send
-        command.append(toSend.size());
-
-        for (String sendInfo : toSend) {
-          String[] parts = sendInfo.split(" ");
-          String filename = parts[0];
-          String targetPort = parts[1];
-
-          command.append(" ").append(filename)
-              .append(" 1 ") // Number of target Dstores
-              .append(targetPort);
-        }
-
-        // Add files to remove
-        command.append(" ").append(toRemove.size());
-
-        for (String filename : toRemove) {
-          command.append(" ").append(filename);
-        }
-
-        try {
-          dstore.getWriter().println(command.toString());
-        } catch (Exception e) {
-          System.err.println("Error sending REBALANCE to Dstore " + port + ": " + e.getMessage());
-          rebalanceLatch.countDown();
-        }
-      }
-
-      // Wait for all Dstores to complete rebalance or timeout
-      try {
-        rebalanceLatch.await(timeout * 3, TimeUnit.MILLISECONDS);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-
-      System.out.println("Rebalance operation completed");
-
-    } catch (Exception e) {
-      System.err.println("Error during rebalance: " + e.getMessage());
-    } finally {
-      synchronized (rebalanceLock) {
-        rebalanceInProgress = false;
-        rebalanceLock.notifyAll();
-      }
+      Controller controller = new Controller(port, replicationFactor, timeout, rebalancePeriod);
+      controller.start();
+    } catch (NumberFormatException e) {
+      System.err.println("Invalid arguments: " + e.getMessage());
     }
   }
 
-  private List<Integer> selectDstoresForStorage(int filesize) {
-    List<Integer> availableDstores = new ArrayList<>(connectedDstores.keySet());
-
-    if (availableDstores.size() < replicationFactor) {
-      return Collections.emptyList();
-    }
-
-    // Sort Dstores by number of files they store (load balancing)
-    Map<Integer, Integer> dstoreLoads = new HashMap<>();
-
-    for (int port : availableDstores) {
-      int fileCount = 0;
-      for (String filename : fileIndex.getCompleteFiles()) {
-        Set<Integer> dstores = fileIndex.getDstoresForFile(filename);
-        if (dstores.contains(port)) {
-          fileCount++;
-        }
-      }
-      dstoreLoads.put(port, fileCount);
-    }
-
-    availableDstores.sort(Comparator.comparing(dstoreLoads::get));
-
-    // Return the R least loaded Dstores
-    return availableDstores.subList(0, replicationFactor);
+  private enum FileState {
+    NONE,
+    STORE_IN_PROGRESS,
+    STORE_COMPLETE,
+    REMOVE_IN_PROGRESS
   }
 
-  class DstoreInfo {
-    private final int port;
-    private final Socket socket;
-    private final PrintWriter writer;
-    private final BufferedReader reader;
+  private static class StoreOperation {
+    private final Socket clientSocket;
+    private final String filename;
+    private final long filesize;
+    private final List<Integer> selectedDstores;
+    private final Set<Integer> acknowledgedDstores = Collections.synchronizedSet(new HashSet<>());
 
-    public DstoreInfo(int port, Socket socket) throws IOException {
-      this.port = port;
-      this.socket = socket;
-      this.writer = new PrintWriter(socket.getOutputStream(), true);
-      this.reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+    public StoreOperation(Socket clientSocket, String filename, long filesize, List<Integer> selectedDstores) {
+      this.clientSocket = clientSocket;
+      this.filename = filename;
+      this.filesize = filesize;
+      this.selectedDstores = selectedDstores;
     }
 
-    public Socket getSocket() {
-      return socket;
+    public void addAck(int dstorePort) {
+      acknowledgedDstores.add(dstorePort);
     }
 
-    public PrintWriter getWriter() {
-      return writer;
+    public boolean isComplete() {
+      return acknowledgedDstores.size() >= selectedDstores.size();
     }
 
-    public BufferedReader getReader() {
-      return reader;
+    public Socket getClientSocket() {
+      return clientSocket;
+    }
+
+    public String getFilename() {
+      return filename;
+    }
+
+    public long getFilesize() {
+      return filesize;
+    }
+
+    public List<Integer> getSelectedDstores() {
+      return selectedDstores;
+    }
+  }
+
+  private static class RemoveOperation {
+    private final Socket clientSocket;
+    private final String filename;
+    private final List<Integer> targetDstores;
+    private final Set<Integer> acknowledgedDstores = Collections.synchronizedSet(new HashSet<>());
+
+    public RemoveOperation(Socket clientSocket, String filename, List<Integer> targetDstores) {
+      this.clientSocket = clientSocket;
+      this.filename = filename;
+      this.targetDstores = targetDstores;
+    }
+
+    public void addAck(int dstorePort) {
+      acknowledgedDstores.add(dstorePort);
+    }
+
+    public boolean isComplete() {
+      return acknowledgedDstores.size() >= targetDstores.size();
+    }
+
+    public Socket getClientSocket() {
+      return clientSocket;
+    }
+
+    public String getFilename() {
+      return filename;
+    }
+  }
+
+  private static class ReloadState {
+    private final String filename;
+    private final List<Integer> remainingDstores;
+
+    public ReloadState(String filename, List<Integer> remainingDstores) {
+      this.filename = filename;
+      this.remainingDstores = remainingDstores;
+    }
+
+    public String getFilename() {
+      return filename;
+    }
+
+    public List<Integer> getRemainingDstores() {
+      return remainingDstores;
+    }
+  }
+
+  private static class RebalanceCommand {
+    private final List<FileToSend> filesToSend = new ArrayList<>();
+    private final List<String> filesToRemove = new ArrayList<>();
+
+    public void addFileToSend(String filename, List<Integer> dstorePorts) {
+      filesToSend.add(new FileToSend(filename, dstorePorts));
+    }
+
+    public void addFileToRemove(String filename) {
+      filesToRemove.add(filename);
+    }
+
+    @Override
+    public String toString() {
+      StringBuilder builder = new StringBuilder();
+
+      // Add files to send
+      builder.append(filesToSend.size());
+      for (FileToSend file : filesToSend) {
+        builder.append(" ").append(file.getFilename());
+        builder.append(" ").append(file.getDstorePorts().size());
+        for (int port : file.getDstorePorts()) {
+          builder.append(" ").append(port);
+        }
+      }
+
+      // Add files to remove
+      builder.append(" ").append(filesToRemove.size());
+      for (String file : filesToRemove) {
+        builder.append(" ").append(file);
+      }
+
+      return builder.toString();
+    }
+  }
+
+  private static class FileToSend {
+    private final String filename;
+    private final List<Integer> dstorePorts;
+
+    public FileToSend(String filename, List<Integer> dstorePorts) {
+      this.filename = filename;
+      this.dstorePorts = dstorePorts;
+    }
+
+    public String getFilename() {
+      return filename;
+    }
+
+    public List<Integer> getDstorePorts() {
+      return dstorePorts;
     }
   }
 }

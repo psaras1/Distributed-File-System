@@ -8,37 +8,43 @@ public class FileIndex {
     this.files = new ConcurrentHashMap<>();
   }
 
-  public void addFile(String filename, int filesize) {
+  public synchronized void addFile(String filename, int filesize) {
     files.put(filename, new FileInfo(filename, filesize));
+    System.out.println("Added file to index: " + filename + " (" + filesize + " bytes)");
   }
 
-  public boolean addDstoreForFile(String filename, int port) {
+  public synchronized boolean addDstoreForFile(String filename, int port) {
     FileInfo info = files.get(filename);
     if (info != null) {
-      info.dstorePorts.add(Integer.valueOf(port));
+      boolean added = info.dstorePorts.add(Integer.valueOf(port));
+      if (added) {
+        System.out.println("Added Dstore " + port + " for file " + filename +
+            " (total Dstores: " + info.dstorePorts.size() + ")");
+      }
       return true;
     }
     return false;
   }
 
-  public void markStoreComplete(String filename) {
+  public synchronized void markStoreComplete(String filename) {
     FileInfo info = files.get(filename);
     if (info != null) {
       info.state = FileState.STORE_COMPLETE;
+      System.out.println("Marked file as STORE_COMPLETE: " + filename);
     }
   }
 
-  public FileState getFileState(String filename) {
+  public synchronized FileState getFileState(String filename) {
     FileInfo info = files.get(filename);
     return info != null ? info.state : null;
   }
 
-  public Set<Integer> getDstoresForFile(String filename) {
+  public synchronized Set<Integer> getDstoresForFile(String filename) {
     FileInfo info = files.get(filename);
     return info != null ? new HashSet<>(info.dstorePorts) : Collections.emptySet();
   }
 
-  public List<String> getCompleteFiles() {
+  public synchronized List<String> getCompleteFiles() {
     List<String> completeFiles = new ArrayList<>();
     for (Map.Entry<String, FileInfo> entry : files.entrySet()) {
       if (entry.getValue().state == FileState.STORE_COMPLETE) {
@@ -48,39 +54,50 @@ public class FileIndex {
     return completeFiles;
   }
 
-  public void removeFile(String filename) {
-    files.remove(filename);
+  public synchronized List<String> getAllFiles() {
+    return new ArrayList<>(files.keySet());
   }
 
-  public boolean fileExists(String filename) {
+  public synchronized void removeFile(String filename) {
+    files.remove(filename);
+    System.out.println("Removed file from index: " + filename);
+  }
+
+  public synchronized boolean fileExists(String filename) {
     return files.containsKey(filename);
   }
 
-  public int getFileSize(String filename) {
+  public synchronized int getFileSize(String filename) {
     FileInfo info = files.get(filename);
     return info != null ? info.filesize : -1;
   }
 
-  public void removeDstoreFromFile(String filename, int port) {
+  public synchronized void removeDstoreFromFile(String filename, int port) {
     FileInfo info = files.get(filename);
     if (info != null) {
-      info.dstorePorts.remove(Integer.valueOf(port));
+      boolean removed = info.dstorePorts.remove(Integer.valueOf(port));
+      if (removed) {
+        System.out.println("Removed Dstore " + port + " from file " + filename +
+            " (remaining Dstores: " + info.dstorePorts.size() + ")");
+      }
     }
   }
 
-  public int getReplicationCount(String filename) {
+  public synchronized int getReplicationCount(String filename) {
     FileInfo info = files.get(filename);
     return info != null ? info.dstorePorts.size() : 0;
   }
 
-  public void startFileRemoval(String filename) {
+  public synchronized void startFileRemoval(String filename) {
     FileInfo info = files.get(filename);
     if (info != null) {
       info.state = FileState.REMOVE_IN_PROGRESS;
+      System.out.println("Marked file as REMOVE_IN_PROGRESS: " + filename);
     }
   }
 
-  class FileInfo {
+  // Static inner class to avoid implicit reference to the outer class
+  static class FileInfo {
     private final String filename;
     final int filesize;
     private final Set<Integer> dstorePorts;
@@ -89,7 +106,7 @@ public class FileIndex {
     public FileInfo(String filename, int filesize) {
       this.filename = filename;
       this.filesize = filesize;
-      this.dstorePorts = new HashSet<>();
+      this.dstorePorts = Collections.synchronizedSet(new HashSet<>());
       this.state = FileState.STORE_IN_PROGRESS;
     }
   }

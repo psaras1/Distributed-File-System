@@ -13,8 +13,8 @@ public class SimpleTest {
 
     try {
       // Create a small test file
-      String content = "This is a test file for the distributed file system.";
-      File testFile = new File("test_file.txt");
+      String content = "test file for the distributed file system.";
+      File testFile = new File("test_file1.txt");
       try (FileWriter writer = new FileWriter(testFile)) {
         writer.write(content);
       }
@@ -53,19 +53,22 @@ public class SimpleTest {
           // Connect to each Dstore and send the file
           for (int i = 1; i < parts.length; i++) {
             int dstorePort = Integer.parseInt(parts[i]);
-            System.out.println("Connecting to Dstore on port " + dstorePort);
+            System.out.println("\nConnecting to Dstore on port " + dstorePort);
 
-            try (Socket dstoreSocket = new Socket("localhost", dstorePort)) {
+            try {
+              Socket dstoreSocket = new Socket("localhost", dstorePort);
               dstoreSocket.setSoTimeout(timeout);
 
               BufferedReader dstoreReader = new BufferedReader(
                   new InputStreamReader(dstoreSocket.getInputStream()));
-              PrintWriter dstoreWriter = new PrintWriter(dstoreSocket.getOutputStream(), true);
-              OutputStream dstoreOut = dstoreSocket.getOutputStream();
+              PrintWriter dstoreWriter = new PrintWriter(
+                  dstoreSocket.getOutputStream(), true);
 
               // Send STORE command to Dstore
-              dstoreWriter.println("STORE test_file.txt " + testFile.length());
-              System.out.println("Sent to Dstore " + dstorePort + ": STORE test_file.txt " + testFile.length());
+              String storeCmd = "STORE test_file.txt " + testFile.length();
+              System.out.println("Sending to Dstore " + dstorePort + ": " + storeCmd);
+              dstoreWriter.println(storeCmd);
+              dstoreWriter.flush();
 
               // Wait for ACK
               String dstoreResponse = dstoreReader.readLine();
@@ -73,11 +76,18 @@ public class SimpleTest {
 
               if ("ACK".equals(dstoreResponse)) {
                 // Send file content
+                System.out.println("Sending file content (" + fileContent.length + " bytes) to Dstore " + dstorePort);
+                OutputStream dstoreOut = dstoreSocket.getOutputStream();
                 dstoreOut.write(fileContent);
                 dstoreOut.flush();
-                System.out.println("Sent file content to Dstore " + dstorePort);
+                System.out.println("File content sent to Dstore " + dstorePort);
+
+                // Close this Dstore connection after sending
+                dstoreSocket.close();
+                System.out.println("Closed connection to Dstore " + dstorePort);
               } else {
                 System.out.println("Did not receive ACK from Dstore " + dstorePort);
+                dstoreSocket.close();
               }
             } catch (Exception e) {
               System.out.println("Error communicating with Dstore " + dstorePort + ": " + e.getMessage());
@@ -86,13 +96,14 @@ public class SimpleTest {
           }
 
           // Wait for STORE_COMPLETE from controller
+          System.out.println("\nWaiting for STORE_COMPLETE from controller...");
           response = reader.readLine();
           System.out.println("Received from controller: " + response);
 
           if ("STORE_COMPLETE".equals(response)) {
-            System.out.println("Store operation completed successfully");
+            System.out.println("✅ Store operation completed successfully");
           } else {
-            System.out.println("Store operation failed");
+            System.out.println("❌ Store operation failed: " + response);
           }
         }
       }
